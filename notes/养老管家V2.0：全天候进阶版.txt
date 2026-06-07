@@ -1,0 +1,448 @@
+import time
+import numpy
+import pandas as pd
+from pandas import Series
+import bisect
+from jqdata import *
+
+def initialize(context):
+    """初始化函数，回测开始时执行"""
+    # 基础设置
+    set_option("avoid_future_data", True)
+    set_benchmark('000300.XSHG')
+    set_option('use_real_price', True)
+    set_slippage(FixedSlippage(0.002))
+    
+    # 设置交易成本
+    set_order_cost(OrderCost(
+        open_tax=0, 
+        close_tax=0, 
+        open_commission=0.0002, 
+        close_commission=0.0002, 
+        close_today_commission=0, 
+        min_commission=5
+    ), type='fund')
+    
+    log.set_level('system', 'error')
+    log.set_level('order', 'error')
+    
+    # --- 关键参数设置 ---
+    # 现金管理：预留20%纯现金 + 20%债券 = 40%防御仓位
+    g.cash_ratio = 0.20 
+    g.cash_fund = '511880.XSHG'  # 银华日利(货币基金)
+    
+    # 资产配置逻辑 (全天候进阶版)
+    # 总仓位：股票(红利+标普) 45% + 黄金 15% + 债券 20% + 现金 20% = 100%
+    g.strategy_funds = {
+        '512890.XSHG': {            # 红利低波ETF (A股核心)
+            'ratio': 0.25,          # 占总资产25%
+            'ma_window': 200,
+            'type': 'risk',         # 标记为风险资产
+        },
+        '513500.XSHG': {            # 标普500 ETF (美股核心)
+            'ratio': 0.20,          # 占总资产20%
+            'ma_window': 200,
+            'type': 'risk',
+        },
+        '518880.XSHG': {            # 黄金ETF (避险对冲)
+            'ratio': 0.15,          # 占总资产15%
+            'ma_window': 200,
+            'type': 'risk',
+        },
+        # 【核心升级】新增长久期债券，用于对冲股市下跌风险
+        '511260.XSHG': {            # 十年国债ETF (利率对冲)
+            'ratio': 0.20,          # 占总资产20%
+            'ma_window': 200,       # 均线周期
+            'type': 'defense',      # 标记为防御资产
+        }
+    }
+    
+    # 尾盘调仓
+    run_daily(trade_decision, time='14:50', reference_security='000300.XSHG')
+    
+    log.info('策略启动：养老管家V2.0全天候进阶版')
+
+def get_current_price(security):
+    """获取当前最新真实价格"""
+    return get_current_data()[security].last_price
+
+def calculate_target_ratio(current_price, ma_value, config):
+    """
+    动态择时核心算法 (V2.0升级版)
+    区分风险资产与防御资产的择时逻辑
+    """
+    base_ratio = config['ratio']
+    
+    # 【V2.0核心逻辑】防御资产(债券)采用"买入持有+止损"策略
+    # 逻辑：债券主要用来对冲股市下跌，平时应保持固定仓位。
+    # 只有在债券自身进入大熊市(跌破均线)时才止损，避免利率风险。
+    if config.get('type') == 'defense':
+        if current_price < ma_value:  # 债券跌破均线，暂时离场观望(转现金)
+            return base_ratio * 0.0  # 清仓止跌
+        else:
+            return base_ratio  # 维持目标仓位，享受票息和价差
+    
+    # 【风险资产】维持原版分批加减仓逻辑
+    # 泡沫区 (价格 > 均线*1.2): 清仓
+    if current_price > ma_value * 1.20:
+        return 0.0
+    # 高估区 (均线*1.1 < 价格 < 均线*1.2): 减半
+    elif current_price > ma_value * 1.10:
+        return base_ratio * 0.5
+    # 合理区 (均线 < 价格 < 均线*1.1): 持有
+    elif current_price >= ma_value:
+        return base_ratio
+    # 轻度低估 (均线*0.95 < 价格 < 均线): 加仓至1.2倍
+    elif current_price >= ma_value * 0.95:
+        return base_ratio * 1.2
+    # 重度低估 (价格 < 均线*0.95): 重仓抄底
+    else:
+        return base_ratio * 1.5
+
+def trade_decision(context):
+    total_value = context.portfolio.total_value
+    
+    # === 第一步：计算所有标的的目标仓位 ===
+    adjustments = {}
+    for security, config in g.strategy_funds.items():
+        close_data = get_bars(security, count=config['ma_window'], unit='1d', fields=['close'], include_now=False)
+        
+        if close_data is None or len(close_data['close']) < config['ma_window']:
+            continue
+            
+        ma_value = close_data['close'].mean()
+        current_price = get_current_price(security)
+        if current_price <= 0 or ma_value <= 0:
+            continue
+        
+        # 计算动态目标仓位
+        dynamic_ratio = calculate_target_ratio(current_price, ma_value, config)
+        target_value = total_value * dynamic_ratio
+        
+        # 当前持仓市值
+        position_amount = context.portfolio.positions[security].closeable_amount
+        position_value = position_amount * current_price
+        
+        # 计算差额
+        adjust_value = target_value - position_value
+        
+        # 阈值设置：过滤微小波动 (总资产1%以上才调仓)
+        if abs(adjust_value) > total_value * 0.01:
+            adjustments[security] = {
+                'adjust_value': adjust_value,
+                'current_price': current_price,
+                'is_defense': config.get('type') == 'defense'
+            }
+            
+    # === 第二步：先执行卖出操作，释放资金 ===
+    for security, data in adjustments.items():
+        if data['adjust_value'] < 0:  # 需要卖出
+            sell_value = abs(data['adjust_value'])
+            shares = int(sell_value / data['current_price'])
+            position_amount = context.portfolio.positions[security].closeable_amount
+            if shares > position_amount: shares = position_amount
+            
+            if shares >= 100:
+                log.info(f"卖出 {security}: {shares}股")
+                order(security, -shares)
+                
+    # === 第三步：执行买入操作 ===
+    # 计算当前非现金资产的总市值上限
+    # V2.0版：风险资产上限约为80% (预留20%纯现金底线)
+    # 注意：这里限制的是"纯现金"底线，债券ETF算作非现金资产
+    max_allowed_non_cash_value = total_value * (1 - g.cash_ratio)
+    
+    current_non_cash_value = 0
+    for s in g.strategy_funds.keys():
+        pos = context.portfolio.positions[s].closeable_amount
+        p = get_current_price(s)
+        if p and pos:
+            current_non_cash_value += pos * p
+
+    for security, data in adjustments.items():
+        if data['adjust_value'] > 0:  # 需要买入
+            real_buy_value = data['adjust_value']
+            
+            # 检查买入后是否会击穿20%现金底线
+            if (current_non_cash_value + real_buy_value) > max_allowed_non_cash_value:
+                real_buy_value = max(0, max_allowed_non_cash_value - current_non_cash_value)
+            
+            if real_buy_value > 0:
+                # 检查可用资金
+                available_cash = context.portfolio.available_cash
+                cash_shortage = real_buy_value - available_cash
+                
+                # 如果现金不够，先卖出货币基金(511880)补充弹药
+                if cash_shortage > 0:
+                    cf_pos = context.portfolio.positions[g.cash_fund].closeable_amount
+                    if cf_pos > 0:
+                        cf_price = get_current_price(g.cash_fund)
+                        sell_cf_shares = min(int((cash_shortage * 1.01) / cf_price) + 1, cf_pos)
+                        if sell_cf_shares >= 100:
+                            log.info(f"提取现金: 卖出货币基金 {g.cash_fund} {sell_cf_shares}股")
+                            order(g.cash_fund, -sell_cf_shares)
+                
+                # 执行买入
+                final_buy_cash = min(real_buy_value, context.portfolio.available_cash)
+                shares = int(final_buy_cash / data['current_price'])
+                
+                if shares >= 100:
+                    log.info(f"买入 {security}: {shares}股")
+                    order(security, shares)
+                    current_non_cash_value += shares * data['current_price']
+
+    # === 第四步：现金归位 (剩余资金买入货基) ===
+    available_cash = context.portfolio.available_cash
+    if available_cash > 1000: 
+        cf_price = get_current_price(g.cash_fund)
+        if cf_price > 0:
+            cf_shares = int((available_cash - 500) / cf_price)
+            if cf_shares >= 100:
+                log.info(f"闲资归位: 买入货币基金 {g.cash_fund} {cf_shares}股")
+                order(g.cash_fund, cf_shares)
+
+def after_market_close(context):
+    """收盘后输出日志"""
+    total_value = context.portfolio.total_value
+    log.info(f"当前总资产: {total_value:.2f}")
+    
+    cf_pos = context.portfolio.positions[g.cash_fund].closeable_amount
+    cf_price = get_current_price(g.cash_fund)
+    cf_value = cf_pos * cf_price
+    log.info(f"现金管家 [{g.cash_fund}]: {cf_value/total_value:.2%} (价值:{cf_value:.0f})")
+    
+    for security, config in g.strategy_funds.items():
+        pos = context.portfolio.positions[security].closeable_amount
+        price = get_current_price(security)
+        value = pos * price
+        log.info(f"配置资产 [{security}]: 当前仓位 {value/total_value:.2%} (价值:{value:.0f})")
+        
+    log.info('##############################################################')# 克隆自聚宽文章：https://www.joinquant.com/post/70466
+# 标题：【养老管家V2.0】年化10.44%：全天候进阶版发布说明
+# 作者：crispshark
+
+# 养老管家V2.0：全天候进阶版
+# 核心升级：引入长久期债券(511260)替代半数现金，构建真正的股债对冲机制
+# 优化贡献：Crispshark / GLM5.1 (策略重构与代码优化)
+# 致谢：策略原型（量化芒格）
+
+import time
+import numpy
+import pandas as pd
+from pandas import Series
+import bisect
+from jqdata import *
+
+def initialize(context):
+    """初始化函数，回测开始时执行"""
+    # 基础设置
+    set_option("avoid_future_data", True)
+    set_benchmark('000300.XSHG')
+    set_option('use_real_price', True)
+    set_slippage(FixedSlippage(0.002))
+    
+    # 设置交易成本
+    set_order_cost(OrderCost(
+        open_tax=0, 
+        close_tax=0, 
+        open_commission=0.0002, 
+        close_commission=0.0002, 
+        close_today_commission=0, 
+        min_commission=5
+    ), type='fund')
+    
+    log.set_level('system', 'error')
+    log.set_level('order', 'error')
+    
+    # --- 关键参数设置 ---
+    # 现金管理：预留20%纯现金 + 20%债券 = 40%防御仓位
+    g.cash_ratio = 0.20 
+    g.cash_fund = '511880.XSHG'  # 银华日利(货币基金)
+    
+    # 资产配置逻辑 (全天候进阶版)
+    # 总仓位：股票(红利+标普) 45% + 黄金 15% + 债券 20% + 现金 20% = 100%
+    g.strategy_funds = {
+        '512890.XSHG': {            # 红利低波ETF (A股核心)
+            'ratio': 0.25,          # 占总资产25%
+            'ma_window': 200,
+            'type': 'risk',         # 标记为风险资产
+        },
+        '513500.XSHG': {            # 标普500 ETF (美股核心)
+            'ratio': 0.20,          # 占总资产20%
+            'ma_window': 200,
+            'type': 'risk',
+        },
+        '518880.XSHG': {            # 黄金ETF (避险对冲)
+            'ratio': 0.15,          # 占总资产15%
+            'ma_window': 200,
+            'type': 'risk',
+        },
+        # 【核心升级】新增长久期债券，用于对冲股市下跌风险
+        '511260.XSHG': {            # 十年国债ETF (利率对冲)
+            'ratio': 0.20,          # 占总资产20%
+            'ma_window': 200,       # 均线周期
+            'type': 'defense',      # 标记为防御资产
+        }
+    }
+    
+    # 尾盘调仓
+    run_daily(trade_decision, time='14:50', reference_security='000300.XSHG')
+    
+    log.info('策略启动：养老管家V2.0全天候进阶版')
+
+def get_current_price(security):
+    """获取当前最新真实价格"""
+    return get_current_data()[security].last_price
+
+def calculate_target_ratio(current_price, ma_value, config):
+    """
+    动态择时核心算法 (V2.0升级版)
+    区分风险资产与防御资产的择时逻辑
+    """
+    base_ratio = config['ratio']
+    
+    # 【V2.0核心逻辑】防御资产(债券)采用"买入持有+止损"策略
+    # 逻辑：债券主要用来对冲股市下跌，平时应保持固定仓位。
+    # 只有在债券自身进入大熊市(跌破均线)时才止损，避免利率风险。
+    if config.get('type') == 'defense':
+        if current_price < ma_value:  # 债券跌破均线，暂时离场观望(转现金)
+            return base_ratio * 0.0  # 清仓止跌
+        else:
+            return base_ratio  # 维持目标仓位，享受票息和价差
+    
+    # 【风险资产】维持原版分批加减仓逻辑
+    # 泡沫区 (价格 > 均线*1.2): 清仓
+    if current_price > ma_value * 1.20:
+        return 0.0
+    # 高估区 (均线*1.1 < 价格 < 均线*1.2): 减半
+    elif current_price > ma_value * 1.10:
+        return base_ratio * 0.5
+    # 合理区 (均线 < 价格 < 均线*1.1): 持有
+    elif current_price >= ma_value:
+        return base_ratio
+    # 轻度低估 (均线*0.95 < 价格 < 均线): 加仓至1.2倍
+    elif current_price >= ma_value * 0.95:
+        return base_ratio * 1.2
+    # 重度低估 (价格 < 均线*0.95): 重仓抄底
+    else:
+        return base_ratio * 1.5
+
+def trade_decision(context):
+    total_value = context.portfolio.total_value
+    
+    # === 第一步：计算所有标的的目标仓位 ===
+    adjustments = {}
+    for security, config in g.strategy_funds.items():
+        close_data = get_bars(security, count=config['ma_window'], unit='1d', fields=['close'], include_now=False)
+        
+        if close_data is None or len(close_data['close']) < config['ma_window']:
+            continue
+            
+        ma_value = close_data['close'].mean()
+        current_price = get_current_price(security)
+        if current_price <= 0 or ma_value <= 0:
+            continue
+        
+        # 计算动态目标仓位
+        dynamic_ratio = calculate_target_ratio(current_price, ma_value, config)
+        target_value = total_value * dynamic_ratio
+        
+        # 当前持仓市值
+        position_amount = context.portfolio.positions[security].closeable_amount
+        position_value = position_amount * current_price
+        
+        # 计算差额
+        adjust_value = target_value - position_value
+        
+        # 阈值设置：过滤微小波动 (总资产1%以上才调仓)
+        if abs(adjust_value) > total_value * 0.01:
+            adjustments[security] = {
+                'adjust_value': adjust_value,
+                'current_price': current_price,
+                'is_defense': config.get('type') == 'defense'
+            }
+            
+    # === 第二步：先执行卖出操作，释放资金 ===
+    for security, data in adjustments.items():
+        if data['adjust_value'] < 0:  # 需要卖出
+            sell_value = abs(data['adjust_value'])
+            shares = int(sell_value / data['current_price'])
+            position_amount = context.portfolio.positions[security].closeable_amount
+            if shares > position_amount: shares = position_amount
+            
+            if shares >= 100:
+                log.info(f"卖出 {security}: {shares}股")
+                order(security, -shares)
+                
+    # === 第三步：执行买入操作 ===
+    # 计算当前非现金资产的总市值上限
+    # V2.0版：风险资产上限约为80% (预留20%纯现金底线)
+    # 注意：这里限制的是"纯现金"底线，债券ETF算作非现金资产
+    max_allowed_non_cash_value = total_value * (1 - g.cash_ratio)
+    
+    current_non_cash_value = 0
+    for s in g.strategy_funds.keys():
+        pos = context.portfolio.positions[s].closeable_amount
+        p = get_current_price(s)
+        if p and pos:
+            current_non_cash_value += pos * p
+
+    for security, data in adjustments.items():
+        if data['adjust_value'] > 0:  # 需要买入
+            real_buy_value = data['adjust_value']
+            
+            # 检查买入后是否会击穿20%现金底线
+            if (current_non_cash_value + real_buy_value) > max_allowed_non_cash_value:
+                real_buy_value = max(0, max_allowed_non_cash_value - current_non_cash_value)
+            
+            if real_buy_value > 0:
+                # 检查可用资金
+                available_cash = context.portfolio.available_cash
+                cash_shortage = real_buy_value - available_cash
+                
+                # 如果现金不够，先卖出货币基金(511880)补充弹药
+                if cash_shortage > 0:
+                    cf_pos = context.portfolio.positions[g.cash_fund].closeable_amount
+                    if cf_pos > 0:
+                        cf_price = get_current_price(g.cash_fund)
+                        sell_cf_shares = min(int((cash_shortage * 1.01) / cf_price) + 1, cf_pos)
+                        if sell_cf_shares >= 100:
+                            log.info(f"提取现金: 卖出货币基金 {g.cash_fund} {sell_cf_shares}股")
+                            order(g.cash_fund, -sell_cf_shares)
+                
+                # 执行买入
+                final_buy_cash = min(real_buy_value, context.portfolio.available_cash)
+                shares = int(final_buy_cash / data['current_price'])
+                
+                if shares >= 100:
+                    log.info(f"买入 {security}: {shares}股")
+                    order(security, shares)
+                    current_non_cash_value += shares * data['current_price']
+
+    # === 第四步：现金归位 (剩余资金买入货基) ===
+    available_cash = context.portfolio.available_cash
+    if available_cash > 1000: 
+        cf_price = get_current_price(g.cash_fund)
+        if cf_price > 0:
+            cf_shares = int((available_cash - 500) / cf_price)
+            if cf_shares >= 100:
+                log.info(f"闲资归位: 买入货币基金 {g.cash_fund} {cf_shares}股")
+                order(g.cash_fund, cf_shares)
+
+def after_market_close(context):
+    """收盘后输出日志"""
+    total_value = context.portfolio.total_value
+    log.info(f"当前总资产: {total_value:.2f}")
+    
+    cf_pos = context.portfolio.positions[g.cash_fund].closeable_amount
+    cf_price = get_current_price(g.cash_fund)
+    cf_value = cf_pos * cf_price
+    log.info(f"现金管家 [{g.cash_fund}]: {cf_value/total_value:.2%} (价值:{cf_value:.0f})")
+    
+    for security, config in g.strategy_funds.items():
+        pos = context.portfolio.positions[security].closeable_amount
+        price = get_current_price(security)
+        value = pos * price
+        log.info(f"配置资产 [{security}]: 当前仓位 {value/total_value:.2%} (价值:{value:.0f})")
+        
+    log.info('##############################################################')

@@ -1,0 +1,788 @@
+
+
+
+import copy
+import math
+import numpy as np
+import pandas as pd
+from datetime import timedelta
+from jqdata import *
+from jqfactor import *
+
+
+""" ====================== 基础配置 ====================== """
+
+
+def initialize(context):
+    set_backtest()  # 设置回测条件
+    set_params(context)  # 设置参数
+
+    # 过滤日志
+    log.set_level('order', 'error')
+    # log.set_level('system', 'error')
+    # log.set_level('strategy', 'error')
+
+    # 子策略执行计划
+    if g.portfolio_value_proportion[0] > 0:  # 小市值策略
+        run_weekly(xsz_adjustment_sell, 1, '09:50')
+        run_weekly(xsz_adjustment_buy, 1, '09:52')
+
+    if g.portfolio_value_proportion[1] > 0:  # 白马策略
+        run_monthly(bm_before_market_open, 1, time='9:00', reference_security='000300.XSHG')
+        run_monthly(bm_adjust_position_sell, 1, time='09:55', reference_security='000300.XSHG')
+        run_monthly(bm_adjust_position_buy, 1, time='09:57', reference_security='000300.XSHG')
+
+    if g.portfolio_value_proportion[2] > 0:  # ETF策略
+        run_daily(trade_sell, '10:00')
+        run_daily(trade_buy, '10:02')
+        # run_weekly(trade, 1, '10:00')
+
+    run_daily(sell_stocks, '09:35')  # 止损函数
+    run_daily(check_limit_up, '14:00')  # 检查涨停板
+    run_daily(print_position_info, time='15:01')  # 打印每日收益
+    run_daily(make_record, time='15:02')  # 记录各策略每日收益
+    # 收盘后运行
+    #run_daily(after_market_close, time='after_close', reference_security='000300.XSHG')
+
+
+# 参数设置
+def set_params(context):
+    # 策略名
+    g.strategy = 'smallgo'
+    g.starting_cash = 500000
+    g.portfolio_value_proportion = [0.35, 0.3, 0.35]
+    # g.portfolio_value_proportion = [0.4, 0.3, 0.3]
+    # g.portfolio_value_proportion = [1, 0, 0]  # 测试小市值
+    # g.portfolio_value_proportion = [0, 1, 0]  # 测试白马
+    # g.portfolio_value_proportion = [0, 0, 1]  # 测试etf
+    g.strategy_holdings = {
+        1: [],  # 小市值 持仓
+        2: [],  # 白马 持仓
+        3: [],  # ETF 持仓
+    }
+    g.stock_strategy = {}  # 记录股票对应的策略, 反向映射方便检索
+    # 记录策略初始的金额, 用于计算各策略收益
+    g.strategy_starting_cash = {
+        1: g.starting_cash * g.portfolio_value_proportion[0],  # 小市值 初始资金
+        2: g.starting_cash * g.portfolio_value_proportion[1],  # 白马 初始资金
+        3: g.starting_cash * g.portfolio_value_proportion[2],  # ETF 初始资金
+    }
+    # 记录每日策略收益
+    g.strategy_value = {
+        1: g.starting_cash * g.portfolio_value_proportion[0],  # 小市值 初始资金
+        2: g.starting_cash * g.portfolio_value_proportion[1],  # 白马 初始资金
+        3: g.starting_cash * g.portfolio_value_proportion[2],  # ETF 初始资金
+    }
+
+    # 止损配置
+    g.run_stoploss = True  # 是否进行止损
+    g.stoploss_limit = 0.12  # 止损线
+
+    # 策略1全局变量
+    g.up_price = 20  # 个股价格上限
+    g.pass_months = [1, 4]  # 空仓月份（1月和4月）
+    g.stock_num_1 = 5  # 持股数量
+    g.trading_signal = True
+    g.yesterday_HL_list = []  # 昨日涨停股票
+    g.target_list = []  # 目标持仓股票
+    g.limitup_stocks = []  # 涨停股票避免买入
+    g.min_mv = 5  # 最小市值(亿)
+    g.max_mv = 50  # 最大市值(亿)
+    g.reason_to_sell = {}  # 卖出原因记录
+
+    # 策略2全局变量
+    g.stock_num_2 = 5  # 持股数量
+    g.check_out_lists = []
+    g.market_temperature = "warm"
+    g.roe = 10  # ROE权重
+    g.roa = 6  # ROA权重
+
+    # 策略3全局变量
+    g.etf_pool = [
+        '518880.XSHG',  # 黄金ETF
+        "513520.XSHG",  # 日经ETF
+        '513100.XSHG',  # 纳指100
+        '513020.XSHG',  # 港股科技
+
+        '510180.XSHG',  # 上证180
+        "511090.XSHG",  # 30年国债ETF
+        '588120.XSHG',  # 科创板
+        '159915.XSHE',  # 创业板
+
+        "501018.XSHG",  # 南方原油
+        "159980.XSHE",  # 有色ETF
+        "159985.XSHE",  # 豆粕ETF
+    ]
+    g.m_days = 25  # 动量参考天数
+    g.m_score = 4.5  # 动量过滤分数
+    g.stock_sum = 1  # 持有ETF数量
+
+
+# 回测设置
+def set_backtest():
+    set_option('avoid_future_data', True)
+    set_benchmark('000300.XSHG')
+    set_option('use_real_price', True)
+    set_slippage(FixedSlippage(0.0001), type="fund")
+    set_slippage(FixedSlippage(0.02), type="stock")
+    set_order_cost(OrderCost(
+        open_tax=0,
+        close_tax=0.001,
+        open_commission=3 / 10000,
+        close_commission=3 / 10000,
+        close_today_commission=0,
+        min_commission=5,
+    ), type="stock")
+    set_order_cost(OrderCost(
+        open_tax=0,
+        close_tax=0,
+        open_commission=0,
+        close_commission=0,
+        close_today_commission=0,
+        min_commission=0,
+    ), type="mmf")
+
+
+#  尾盘持仓打印
+def print_position_info(context):
+    """打印当前持仓明细（股票代码、名称、成本价、盈亏、持仓金额）"""
+    # 获取当前持仓字典（代码: Position对象）
+    positions = context.portfolio.positions
+    if not positions:
+        return
+    print(f"{'-' * 30} {str(context.current_dt)[:10]} 持仓信息 {'-' * 30}")
+    current_data = get_current_data()
+    # 打印表头, 遍历所有持仓
+    all_pnl_value = 0
+    total_value = 0
+    for stock, pos in positions.items():
+        # 获取股票名称
+        stock_name = get_security_info(stock).display_name
+        # 获取当前价格
+        current_price = current_data[stock].last_price
+        # 计算关键指标
+        cost_price = pos.avg_cost  # 聚宽自动计算平均持仓成本
+        current_value = pos.total_amount * current_price  # 当前价值
+        cost_value = pos.total_amount * pos.avg_cost  # 成本价值
+        pnl_value = current_value - cost_value  # 当前盈亏金额
+        pnl_ratio = ((current_price - cost_price) / cost_price * 100) if cost_price != 0 else 0  # 当前盈亏比例
+        stock_show = f"{stock} {stock_name[:8]}: "
+        stock_show = stock_show.ljust(20)
+        if "ETF" in stock_show:
+            stock_show += "  "
+        current_show = f"{pos.total_amount} * {round(current_price, 2)}"
+        total_value += current_value
+        # 格式化输出
+        print(f"{stock_show}  "
+              f"成本价{cost_price:<7.2f}  "
+              f"当前价{current_price:<7.2f}  "
+              f"持仓{pos.total_amount:.0f}股  "
+              f"价值{current_value:.2f}({current_show:^17})   "
+              f"盈亏 {'📈' if pnl_value > 0 else '📉'} {pnl_ratio:.2f}%( {pnl_value:.2f} )")
+        all_pnl_value += pnl_value
+    print(f"=========  {str(context.current_dt)[:10]} 合计: {total_value:.2f}  总盈亏:  {all_pnl_value:.2f}  =========")
+
+
+# 尾盘记录各个策略的收益
+def make_record(context):
+    positions = context.portfolio.positions
+    if not positions:
+        return
+    current_data = get_current_data()
+    value_data = {1: 0, 2: 0, 3: 0}
+    copy_strategy_value = copy.copy(g.strategy_value)
+    for stock, pos in positions.items():
+        strategy_id = g.stock_strategy[stock]
+        current_value = pos.total_amount * current_data[stock].last_price  # 当前价值
+        cost_value = pos.total_amount * pos.avg_cost  # 成本价值
+        pnl_value = current_value - cost_value  # 当前盈亏金额
+        copy_strategy_value[strategy_id] += pnl_value  # 计算浮盈浮亏
+        value_data[strategy_id] += current_value
+    print(f"=========  策略持仓总价值  =========")
+    print(f"小市值: {value_data[1]}, 白马: {value_data[2]}, ETF: {value_data[3]}")
+    record(小市值=round(copy_strategy_value[1] / g.strategy_starting_cash[1] * 100 - 100, 2))
+    record(白马=round(copy_strategy_value[2] / g.strategy_starting_cash[2] * 100 - 100, 2))
+    record(ETF=round(copy_strategy_value[3] / g.strategy_starting_cash[3] * 100 - 100, 2))
+
+
+
+
+""" ====================== 策略1: 小市值策略 ====================== """
+
+
+# 选股模块
+def xsz_get_stock_list(context):
+    yesterday = context.previous_date
+    current_data = get_current_data()
+
+    #  过滤科创北交股票
+    def filter_kcbj_stock(stock_list):
+        for stock in stock_list[:]:
+            if stock[0] == '4' or stock[0] == '8' or stock[:2] == '68':
+                stock_list.remove(stock)
+        return stock_list
+
+    # 过滤次新股
+    def filter_new_stock(stock_list):
+        return [stock for stock in stock_list if
+                not yesterday - get_security_info(stock).start_date < timedelta(days=365)]
+
+    # 过滤ST及其他具有退市标签的股票
+    def filter_st_stock(stock_list):
+        return [stock for stock in stock_list
+                if not current_data[stock].is_st
+                and 'ST' not in current_data[stock].name
+                and '*' not in current_data[stock].name
+                and '退' not in current_data[stock].name]
+
+    # 过滤停牌股票
+    def filter_paused_stock(stock_list):
+        current_data = get_current_data()
+        return [stock for stock in stock_list if not current_data[stock].paused]
+
+    # 过滤涨停的股票
+    def filter_limitup_stock(stock_list):
+        last_prices = history(1, unit='1m', field='close', security_list=stock_list)
+
+        # 获取当前单位时间（当天/当前分钟）的涨跌停价, 是否停牌，当天的开盘价等
+        current_data = get_current_data()
+        return [stock for stock in stock_list if stock in context.portfolio.positions.keys()
+                or last_prices[stock][-1] < current_data[stock].high_limit]
+
+    # 过滤跌停的股票
+    def filter_limitdown_stock(stock_list):
+        last_prices = history(1, unit='1m', field='close', security_list=stock_list)
+        current_data = get_current_data()
+        return [stock for stock in stock_list if (stock in context.portfolio.positions.keys()
+                                                  or last_prices[stock][-1] > current_data[stock].low_limit)
+                ]
+
+    # 过滤股价
+    def filter_highprice_stock(stock_list):
+        last_prices = history(1, unit='1m', field='close', security_list=stock_list)
+        return [stock for stock in stock_list if stock in context.portfolio.positions.keys()
+                or last_prices[stock][-1] <= g.up_price]
+
+    # 获取股票所属行业
+    def get_stock_industry(stock_list):
+        result = get_industry(security=stock_list)
+        selected_stocks = []
+        industry_list = []
+
+        for stock_code, info in result.items():
+            industry_name = info['sw_l2']['industry_name']
+            if industry_name not in industry_list:
+                industry_list.append(industry_name)
+                selected_stocks.append(stock_code)
+                print(f"行业信息: {industry_name} (股票: {stock_code} {get_security_info(stock_code).display_name})")
+                # 选取了 stock_num 个不同行业的股票
+                if len(industry_list) == g.stock_num_1:
+                    break
+        return selected_stocks
+
+    initial_list = get_index_stocks('399101.XSHE')  # 获取指数成份股
+    initial_list = filter_new_stock(initial_list)  # 过滤次新股 上市小于1年的股票
+    initial_list = filter_kcbj_stock(initial_list)  # 过滤 4 8 68 开头的股票
+    initial_list = filter_st_stock(initial_list)  # 过滤ST股票
+    initial_list = filter_paused_stock(initial_list)  # 过滤停牌股
+    initial_list = filter_highprice_stock(initial_list)  # 过滤股价
+
+    # 获取流通市值最小的200个股票
+    q = query(valuation.code).filter(valuation.code.in_(initial_list)).order_by(
+        valuation.circulating_market_cap.asc()).limit(50)
+    initial_list = list(get_fundamentals(q).code)
+    # 过滤掉涨停的股票
+    initial_list = filter_limitup_stock(initial_list)
+    # 过滤跌停股票
+    initial_list = filter_limitdown_stock(initial_list)
+    # 选取每股收益>0的股票
+    q = query(valuation.code, indicator.eps) \
+        .filter(valuation.code.in_(initial_list)) \
+        .filter(indicator.eps > 0) \
+        .filter(valuation.market_cap > g.min_mv) \
+        .filter(valuation.market_cap < g.max_mv) \
+        .order_by(valuation.market_cap.asc())
+    initial_list = list(get_fundamentals(q).code)
+    initial_list = initial_list[:30]
+    # 每个行业获取1个股票，总共获取g.stock_num个行业的股票
+    final_list = get_stock_industry(initial_list)
+    log.info('选出的股票:%s' % [f"{i} {get_security_info(i).display_name}" for i in final_list])
+    return final_list
+
+
+# 调整持仓
+def xsz_adjustment_sell(context):
+    # 择时信号
+    month = context.current_dt.month
+    day = context.current_dt.day
+    if month in g.pass_months:
+        g.trading_signal = False
+    elif month in [3, 12] and day >= 16:
+        g.trading_signal = False
+    else:
+        g.trading_signal = True
+
+    if not g.trading_signal:
+        # 关键修复：只清空本策略持仓
+        for stock in g.strategy_holdings[1][:]:
+            close_position(context, stock)
+        print('小市值策略：空仓月份，已清仓')
+        return
+
+    g.target_list = xsz_get_stock_list(context)[:g.stock_num_1]
+    #print(f'小市值目标持仓: {g.target_list}')
+
+    # 获取当前持仓
+    current_holdings = g.strategy_holdings[1][:]
+
+    # 卖出不在目标列表中的股票（除昨日涨停股）
+    sell_list = [s for s in current_holdings if s not in g.target_list and s not in g.yesterday_HL_list]
+
+    for stock in sell_list:
+        close_position(context, stock)
+        print(f"小市值策略卖出: {stock}")
+
+
+
+
+def xsz_adjustment_buy(context):
+    # 择时信号
+    month = context.current_dt.month
+    day = context.current_dt.day
+    if month in g.pass_months:
+        g.trading_signal = False
+    elif month in [3, 12] and day >= 16:
+        g.trading_signal = False
+    else:
+        g.trading_signal = True
+
+    if not g.trading_signal:
+        # 关键修复：只清空本策略持仓
+        for stock in g.strategy_holdings[1][:]:
+            continue
+            #close_position(context, stock)
+        print('小市值策略：空仓月份，已清仓')
+        return
+
+    g.target_list = xsz_get_stock_list(context)[:g.stock_num_1]
+    print(f'小市值目标持仓: {g.target_list}')
+
+    # 获取当前持仓
+    current_holdings = g.strategy_holdings[1][:]
+
+    # 卖出不在目标列表中的股票（除昨日涨停股）
+    sell_list = [s for s in current_holdings if s not in g.target_list and s not in g.yesterday_HL_list]
+
+    for stock in sell_list:
+        continue
+        #close_position(context, stock)
+        #print(f"小市值策略卖出: {stock}")
+
+    # 计算可用资金（策略1专用部分）
+    strategy_value = context.portfolio.total_value * g.portfolio_value_proportion[0]
+    current_value = sum(
+        [pos.value for pos in context.portfolio.positions.values() if pos.security in g.strategy_holdings[1]])
+    available_cash = max(0, strategy_value - current_value)  # 确保非负
+
+    # 买入新标的
+    buy_list = [s for s in g.target_list if s not in current_holdings]
+    if buy_list and available_cash > 0:
+        cash_per_stock = available_cash / len(buy_list)
+        for stock in buy_list:
+            if open_position(context, stock, cash_per_stock, 1):
+                print(f"小市值策略买入: {stock}, 金额: {cash_per_stock:.2f}")
+
+""" ====================== 策略2: 白马攻防策略 ====================== """
+
+
+def bm_adjust_position_sell(context):
+    if not g.check_out_lists:
+        bm_before_market_open(context)
+
+    buy_stocks = g.check_out_lists
+
+    # 卖出不在目标列表中的股票（只处理本策略持仓）
+    for stock in g.strategy_holdings[2][:]:
+        current_data = get_current_data()
+        # 不在买入列表则卖出
+        if stock not in buy_stocks:
+            # 涨停无法卖出时跳过
+            if current_data[stock].last_price >= current_data[stock].high_limit:
+                continue
+            close_position(context, stock)
+            print(f"白马策略调出: {stock}")
+
+
+
+
+def bm_adjust_position_buy(context):
+    if not g.check_out_lists:
+        bm_before_market_open(context)
+
+    buy_stocks = g.check_out_lists
+
+    # 卖出不在目标列表中的股票（只处理本策略持仓）
+    for stock in g.strategy_holdings[2][:]:
+        current_data = get_current_data()
+        # 不在买入列表则卖出
+        if stock not in buy_stocks:
+            # 涨停无法卖出时跳过
+            if current_data[stock].last_price >= current_data[stock].high_limit:
+                continue
+            #close_position(context, stock)
+            #print(f"白马策略调出: {stock}")
+
+    # 买入新标的
+    position_count = len([s for s in context.portfolio.positions.keys()
+                          if s in g.strategy_holdings[2]])
+    if len(buy_stocks) > position_count:
+        # 使用策略2专用资金
+        value = context.portfolio.total_value * g.portfolio_value_proportion[1] / g.stock_num_2
+
+        for stock in buy_stocks:
+            if stock not in g.strategy_holdings[2]:
+                if open_position(context, stock, value, 2):
+                    if len(g.strategy_holdings[2]) >= g.stock_num_2:
+                        break
+
+# 市场温度判断
+def market_temperature(context):
+    index300 = attribute_history('000300.XSHG', 220, '1d', ('close'), df=False)['close']
+    market_height = (mean(index300[-5:]) - min(index300)) / (max(index300) - min(index300))
+    if market_height < 0.20:
+        g.market_temperature = "cold"
+
+    elif market_height > 0.90:
+        g.market_temperature = "hot"
+
+    elif max(index300[-60:]) / min(index300) > 1.20:
+        g.market_temperature = "warm"
+    print(f"市场温度: {g.market_temperature}")
+
+
+# 开盘前运行函数
+def bm_before_market_open(context):
+    market_temperature(context)
+    g.check_out_lists = []
+    current_data = get_current_data()
+
+    all_stocks = get_index_stocks("000300.XSHG")  # 以沪深300成分股味股票池进一步筛选
+    # 过滤创业板、ST、停牌、当日涨停
+    all_stocks = [stock for stock in all_stocks if not (
+            (current_data[stock].day_open == current_data[stock].high_limit) or  # 涨停开盘
+            (current_data[stock].day_open == current_data[stock].low_limit) or  # 跌停开盘
+            current_data[stock].paused or  # 停牌
+            current_data[stock].is_st or  # ST
+            ('ST' in current_data[stock].name) or
+            ('*' in current_data[stock].name) or
+            ('退' in current_data[stock].name) or
+            (stock.startswith('30')) or  # 创业
+            (stock.startswith('68')) or  # 科创
+            (stock.startswith('8')) or  # 北交
+            (stock.startswith('4'))  # 北交
+    )]
+    last_prices = history(1, unit='1d', field='close', security_list=all_stocks)
+    all_stocks = [stock for stock in all_stocks if last_prices[stock][-1] <= 50]  # 过滤高价股
+
+    q = None
+    if g.market_temperature == "cold":
+        q = query(
+            valuation.code,
+            indicator.roe,
+            indicator.roa
+        ).filter(
+            valuation.pb_ratio > 0,
+            valuation.pb_ratio < 1,
+            cash_flow.subtotal_operate_cash_inflow > 0,
+            indicator.adjusted_profit > 0,
+            cash_flow.subtotal_operate_cash_inflow / indicator.adjusted_profit > 2.0,
+            indicator.inc_return > 1.5,
+            indicator.inc_net_profit_year_on_year > -15,
+            valuation.code.in_(all_stocks)
+        ).order_by(
+            (indicator.roa / valuation.pb_ratio).desc()
+        ).limit(
+            50
+        )
+    elif g.market_temperature == "warm":
+        q = query(
+            valuation.code,
+            indicator.roe,
+            indicator.roa
+        ).filter(
+            valuation.pb_ratio > 0,
+            valuation.pb_ratio < 1,
+            cash_flow.subtotal_operate_cash_inflow > 0,
+            indicator.adjusted_profit > 0,
+            cash_flow.subtotal_operate_cash_inflow / indicator.adjusted_profit > 1.0,
+            indicator.inc_return > 2.0,
+            indicator.inc_net_profit_year_on_year > 0,
+            valuation.code.in_(all_stocks)
+        ).order_by(
+            (indicator.roa / valuation.pb_ratio).desc()
+        ).limit(
+            50
+        )
+    elif g.market_temperature == "hot":
+        q = query(
+            valuation.code,
+            indicator.roe,
+            indicator.roa
+        ).filter(
+
+            valuation.pb_ratio > 3,
+            cash_flow.subtotal_operate_cash_inflow > 0,
+            indicator.adjusted_profit > 0,
+            cash_flow.subtotal_operate_cash_inflow / indicator.adjusted_profit > 0.5,
+            indicator.inc_return > 3.0,
+            indicator.inc_net_profit_year_on_year > 20,
+            valuation.code.in_(all_stocks)
+        ).order_by(
+            indicator.roa.desc()
+        ).limit(
+            50  # *10
+        )
+
+    """*****************************************************************************************"""
+    df = get_fundamentals(q)
+    df.index = df['code'].values
+
+    # 按照因子给股票排序（相当于各因子平权）
+    # pb_rank= df['pb_ratio'].rank(ascending=True)  # 升序排名（pb越低越好）
+    roe_inv_rank = df['roe'].rank(ascending=False)  # 降序排名（roe越高越好）
+    roa_inv_rank = df['roa'].rank(ascending=False)  # 降序排名（roa越高越好）
+
+    # 应用权重计算综合得分
+    df['point'] = (g.roe * roe_inv_rank + g.roa * roa_inv_rank)
+
+    # 按得分进行排序，取指定数量的股票
+    df = df.sort_values(by='point')  # [:g.buy_stock_count]
+
+    check_out_lists = list(df.code)
+    """*****************************************************************************************"""
+    # 动量趋势过滤，剔除太高和太低的
+    check_out_lists2 = moment_rank(check_out_lists, 25, -1.0, 10.5)
+    # 顺序还是按照动量趋滤前原来的顺序
+    check_out_lists = [x for x in check_out_lists if x in check_out_lists2]
+    g.check_out_lists = check_out_lists[:g.stock_num_2]
+    print("今日股票池：%s" % g.check_out_lists)
+
+
+# 动量计算
+def moment_rank(stock_pool, days, ll, hh):
+    # - 对股票近days天的收盘价取对数，进行加权线性回归（近期权重高）。
+    # - 计算年化收益率（指数化斜率）和R平方（趋势强度）。
+    # - 动量得分 = 年化收益率×R平方。
+
+    def mom(_stock):
+        y = np.log(attribute_history(_stock, days, '1d', ['close'], df=False)['close'])
+        n = len(y)
+        x = np.arange(n)
+        weights = np.linspace(1, 2, n)
+        slope, intercept = np.polyfit(x, y, 1, w=weights)
+        annualized_returns = math.pow(math.exp(slope), 250) - 1
+        residuals = y - (slope * x + intercept)
+        weighted_residuals = weights * residuals ** 2
+        r_squared = 1 - (np.sum(weighted_residuals) / np.sum(weights * (y - np.mean(y)) ** 2))
+        return annualized_returns * r_squared
+
+    score_list = []
+    for stock in stock_pool:
+        score = mom(stock)
+        score_list.append(score)
+    df = pd.DataFrame(index=stock_pool, data={'score': score_list})
+    df = df.sort_values(by='score', ascending=False)  # 降序
+    df = df[(df['score'] > ll) & (df['score'] < hh)]
+    rank_list = list(df.index)
+    return rank_list
+
+
+""" ====================== 策略3: ETF轮动策略 ====================== """
+
+
+def get_etf_rank(etf_pool):
+    data = pd.DataFrame(index=etf_pool, columns=["annualized_returns", "r2", "score"])
+    current_data = get_current_data()
+    for etf in etf_pool:
+        # 获取数据
+        df = attribute_history(etf, g.m_days, "1d", ["close", "high"])
+        prices = np.append(df["close"].values, current_data[etf].last_price)
+
+        # 设置参数
+        y = np.log(prices)
+        x = np.arange(len(y))
+        weights = np.linspace(1, 2, len(y))
+
+        # 计算年化收益率
+        slope, intercept = np.polyfit(x, y, 1, w=weights)
+        data.loc[etf, "annualized_returns"] = math.exp(slope * 250) - 1
+
+        # 计算R2
+        ss_res = np.sum(weights * (y - (slope * x + intercept)) ** 2)
+        ss_tot = np.sum(weights * (y - np.mean(y)) ** 2)
+        data.loc[etf, "r2"] = 1 - ss_res / ss_tot if ss_tot else 0
+
+        # 计算得分
+        score = data.loc[etf, "annualized_returns"] * data.loc[etf, "r2"]
+        data.loc[etf, "score"] = score
+
+        pass_flag = 0
+        # 过滤近3日跌幅超过5%的ETF
+        if min(prices[-1] / prices[-2], prices[-2] / prices[-3], prices[-3] / prices[-4]) < 0.95:
+            data.loc[etf, "score"] = 0
+            pass_flag = 1
+        print(f"{get_stock_name(etf)} 得分: {score}   3日跌幅超过5%: {pass_flag}")
+
+    # 过滤ETF，并按得分降序排列
+    data = data.query(f"0 < score < {g.m_score}").sort_values(by="score", ascending=False)
+    print(f"过滤排序后: {','.join([get_stock_name(i) for i in data.index.tolist()])}")
+    return data.index.tolist()[:1]
+
+
+# ETF交易
+def trade_sell(context):
+    # 获取动量最高的ETF
+    rank_df = get_etf_rank(g.etf_pool)
+    if rank_df:
+        select_etf = rank_df[0]
+        current_etf = None
+
+        # 检查当前持仓
+        for asset in context.portfolio.positions:
+            if asset in g.etf_pool:
+                current_etf = asset
+                break
+
+        # 策略3专用资金
+        strategy_cash = context.portfolio.total_value * g.portfolio_value_proportion[2]
+
+        # 需要调仓的情况
+        if current_etf and current_etf != select_etf:
+            close_position(context, current_etf)  # 卖掉当前的
+            #open_position(context, select_etf, strategy_cash, 3)  # 买入新的
+            print(f"ETF调仓: {current_etf} -> {select_etf}")
+
+
+def trade_buy(context):
+    # 获取动量最高的ETF
+    rank_df = get_etf_rank(g.etf_pool)
+    if rank_df:
+        select_etf = rank_df[0]
+        current_etf = None
+
+        # 检查当前持仓
+        for asset in context.portfolio.positions:
+            if asset in g.etf_pool:
+                current_etf = asset
+                break
+
+        # 策略3专用资金
+        strategy_cash = context.portfolio.total_value * g.portfolio_value_proportion[2]
+
+        # 需要调仓的情况
+        if current_etf and current_etf != select_etf:
+            #close_position(context, current_etf)  # 卖掉当前的
+            open_position(context, select_etf, strategy_cash, 3)  # 买入新的
+            print(f"ETF调仓: {current_etf} -> {select_etf}")
+
+        # 首次买入或恢复持仓
+        elif not current_etf and strategy_cash > 0:
+            open_position(context, select_etf, strategy_cash, 3)  # 买入新的
+            print(f"ETF建仓: {select_etf}")
+            
+            
+            
+            
+""" ====================== 公共策略函数 ====================== """
+
+
+def get_stock_name(security):
+    try:
+        stock_info = get_security_info(security)
+        return stock_info.display_name
+    except Exception:
+        return "未上市"
+
+
+# 开仓买入并记录策略持仓
+def open_position(context, security, value, strategy_id):
+    order = my_order_target_value(context, security, value)
+    if order:
+        g.strategy_holdings[strategy_id].append(security)
+        g.stock_strategy[security] = strategy_id
+    return order
+
+
+# 闭仓卖出并清空策略持仓
+def close_position(context, security):
+    order = my_order_target_value(context, security, 0)
+    if order:
+        strategy_id = g.stock_strategy[security]
+        # 持仓列表移除
+        security in g.strategy_holdings[strategy_id] and g.strategy_holdings[strategy_id].remove(security)
+        # 计算卖出的盈亏
+        pnl_value = (order.price - order.avg_cost) * order.amount
+        # 每日策略总价值更新盈亏
+        g.strategy_value[strategy_id] += pnl_value
+    return order
+
+
+# 止盈止损
+def sell_stocks(context):
+    if not g.run_stoploss:
+        return
+    for stock, pos in context.portfolio.positions.items():
+        # 盈利100%止盈
+        if pos.price >= pos.avg_cost * 2:
+            close_position(context, stock)
+            print(f"止盈卖出 {stock}, 收益率:{(pos.price / pos.avg_cost - 1):.2%}")
+        # 亏损止损
+        elif pos.price <= pos.avg_cost * (1 - g.stoploss_limit):
+            close_position(context, stock)
+            print(f"止损卖出 {stock}, 亏损:{(1 - pos.price / pos.avg_cost):.2%}")
+            g.reason_to_sell[stock] = 'stoploss'
+
+
+# 检查昨日涨停股今日表现
+def check_limit_up(context):
+    # 获取当前持仓
+    holdings = list(context.portfolio.positions.keys())
+    # 获取昨日涨停股
+    if holdings:
+        # 确保所有持仓股票代码都是字符串
+        valid_holdings = [s for s in holdings if isinstance(s, str) and '.' in s]
+        if valid_holdings:
+            df = get_price(valid_holdings, end_date=context.previous_date,
+                           frequency='daily', fields=['close', 'high_limit'],
+                           count=1, panel=False)
+            # 添加容错处理，避免空数据
+            if not df.empty:
+                g.yesterday_HL_list = list(df[df['close'] >= df['high_limit'] * 0.999].index)
+            else:
+                g.yesterday_HL_list = []
+        else:
+            g.yesterday_HL_list = []
+    else:
+        g.yesterday_HL_list = []
+
+    # 检查涨停是否打开
+    for stock in g.yesterday_HL_list:
+        # 验证股票代码格式
+        if not isinstance(stock, str) or '.' not in stock:
+            log.error(f"无效股票代码格式: {stock}, 类型: {type(stock)}")
+            continue
+        try:
+            current_data = get_current_data()[stock]
+            if current_data.last_price < current_data.high_limit * 0.99:  # 打开超过1%
+                close_position(context, stock)
+                print(f"涨停打开卖出 {stock}")
+                g.reason_to_sell[stock] = 'limitup'
+                g.limitup_stocks.append(stock)
+        except Exception as e:
+            log.error(f"处理股票{stock}时出错: {str(e)}")
+
+
+# 封装实盘下单函数
+def my_order_target_value(context, security, value):
+    return order_target_value(security, value)  # 回测使用
+    # return order_target_value_(context, security, value)  # 实盘使用

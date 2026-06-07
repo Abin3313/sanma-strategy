@@ -1,0 +1,309 @@
+
+
+from datetime import datetime, timedelta
+from jqdata import *
+import numpy as np
+import pandas as pd
+
+# ===========================
+# 全局配置
+# ===========================
+BUY_MAX_COUNT = 2
+TODAY_BUY_PRICE_RATIO = 0.97    # 今日价比昨开低3%买入
+
+
+# ===========================
+# 获利筹码计算（不动）
+# ===========================
+def calc_custom_winner(code, end_date):
+    try:
+        df = get_bars(
+            security=code,
+            count=120,
+            unit='1d',
+            fields=['close','high','low','money'],
+            end_dt=end_date
+        )
+        close_arr = df['close']
+        A1 = close_arr[-2]
+        sum_An = 0.0
+        for i in range(120):
+            H = df['high'][i]
+            L = df['low'][i]
+            M = df['money'][i]
+            if H - L < 0.01:
+                part = M
+            else:
+                part = M * (H - A1) / (H - L) if H > A1 else M
+            sum_An += part
+
+        val_df = get_valuation(code, end_date=end_date, count=1, fields=['circulating_market_cap'])
+        circ_value = val_df['circulating_market_cap'].iloc[0] * 100000000
+         # ====================== 【插入这里：打印流通市值】 ======================
+        #log.info(f"【聚宽】{code} 流通市值 = {circ_value}")
+        return round(100 * sum_An / circ_value, 2)
+    except:
+        return -1
+
+# ===========================
+# 9:26 竞价一字板（不动）
+# ===========================
+def get_yizi_auction_stocks(context):
+    log.info("→ 开始获取集合竞价一字板股票...")
+    today = context.current_dt.date()
+    yesterday = context.previous_date
+    stock_list = get_all_securities(['stock']).index.tolist()
+    current_data = get_current_data()
+    stock_list = [s for s in stock_list if not current_data[s].paused and not current_data[s].is_st]
+    log.info(f"→ 全市场过滤后股票数量：{len(stock_list)}")
+
+    start_time = f"{today} 09:15:00"
+    end_time = f"{today} 09:25:00"
+    df_auction = get_call_auction(
+        stock_list,
+        start_date=start_time,
+        end_date=end_time,
+        fields=['time', 'current', 'volume']
+    )
+
+    if df_auction is None or df_auction.empty:
+        log.warning("→ 集合竞价数据为空！")
+        return []
+
+    df_auction = df_auction.reset_index()
+    df_auction['time'] = pd.to_datetime(df_auction['time'])
+    df_auction = df_auction.sort_values('time').groupby('code').last().reset_index()
+
+    df_prev = get_price(
+        stock_list,
+        end_date=yesterday,
+        count=1,
+        fields=['close'],
+        panel=False
+    )
+
+    df_merged = pd.merge(df_prev, df_auction[['code', 'current']], on='code', how='inner')
+    if df_merged.empty:
+        log.warning("→ 竞价与昨日收盘价匹配失败")
+        return []
+
+    df_merged['high_limit'] = df_merged['close'] * 1.098
+    df_yizi = df_merged.query('current >= high_limit - 0.01')
+    yizi_codes = df_yizi['code'].tolist()
+    log.info(f"→ 竞价一字板原始数量：{len(yizi_codes)}")
+    log.info(f"→ 竞价一字板原始数量：{yizi_codes}")
+    
+    ## ====================== 【这里开始：逐只计算 + 逐只打印】 ======================
+    #log.info("\n==============================================")
+    #log.info("           聚宽 逐只筹码检查结果")
+    #log.info("==============================================")
+    
+    final_list = []
+    for code in yizi_codes:
+        ratio = calc_custom_winner(code, yesterday)
+        name = get_security_info(code).display_name
+        
+        # 判断是否通过
+        passed = "✅ 通过" if 300 <= ratio <= 1000 else "❌ 未通过"
+        #log.info(f"{code} {name} | 获利盘比例 = {ratio}% | {passed}")
+        
+        if 300 <= ratio <= 1000:
+            final_list.append(code)
+    
+    log.info("==============================================\n")
+    
+    yizi_codes = [s for s in yizi_codes if 300 <= calc_custom_winner(s, yesterday) <= 1000]
+    log.info(f"→ 筹码300%~1000%过滤后数量：{len(yizi_codes)}")
+    return yizi_codes
+
+# ===========================
+# 1分钟数据（不动）
+# ===========================
+def get_safe_data(code, now):
+    try:
+        pre_bar = get_bars(code, count=1, unit='1m', end_dt=now - timedelta(days=1), fields=['close'])
+        pre_close = pre_bar['close'][0]
+        bar = get_bars(code, count=1, unit='1m', end_dt=now, fields=['close', 'high'])
+        price = bar['close'][0]
+        high  = bar['high'][0]
+        
+        return pre_close, price, high
+    except:
+        return None, None, None
+
+# ===========================
+# 炸板判断（不动）
+# ===========================
+'''
+def check_zhaban(code, now):
+    pre_close, price, high = get_safe_data(code, now)
+    if pre_close is None:
+        return False, 0.0
+    high_limit = pre_close * 1.098
+    zhang = (price / pre_close - 1) * 100
+    is_zhaban = (high >= high_limit - 0.01) and (price < high_limit - 0.005)
+    return is_zhaban, round(zhang, 2)
+'''
+# ===========================
+# 炸板判断（带完整调试打印 → 你要的数值全显示）
+# ===========================
+def check_zhaban(code, now):
+    pre_close, price, high = get_safe_data(code, now)
+    if pre_close is None:
+        return False, 0.0
+
+    # ====================== 核心计算 ======================
+    high_limit = pre_close * 1.098       # 涨停价
+    zhang = (price / pre_close - 1) * 100 # 涨幅
+
+    # 条件1：最高价 摸到涨停
+    cond1 = (high >= high_limit - 0.01)
+    # 条件2：当前价 炸板跌破涨停
+    cond2 = (price < high_limit - 0.005)
+    is_zhaban = cond1 and cond2
+    # ======================================================
+
+    # ====================== 【关键调试打印】 ======================
+    
+    log.info(f"【调试 {code}】 昨09:35收盘价:{pre_close:.2f} | 自计算涨停价:{high_limit:.2f} | 今09:35最高:{high:.2f} | 当前价:{price:.2f}")
+    log.info(f"【调试 {code}】 条件1(触板):{cond1} | 条件2(炸板):{cond2} | 最终炸板:{is_zhaban}")
+
+    return is_zhaban, round(zhang, 2)
+# ===========================
+# 初始化
+# ===========================
+def initialize(context):
+    set_option('avoid_future_data', True)
+    set_option('use_real_price', True)
+    set_slippage(PriceRelatedSlippage(0.001))
+    set_order_cost(OrderCost(
+        open_tax=0, close_tax=0.001,
+        open_commission=0.0001, close_commission=0.0001, min_commission=5
+    ), type='stock')
+    run_daily(prepare_list, '09:26')
+    run_daily(scan_buy, '09:35')
+    run_daily(scan_buy, '09:50')
+    run_daily(scan_buy, '10:05')
+    run_daily(scan_buy, '10:20')
+    run_daily(scan_buy, '10:35')
+    run_daily(scan_buy, '11:00')
+    register_sell_tasks()
+
+# 全局变量
+g.yizi_list = []
+g.temp_target_pool = []  # 6点扫描出来的临时股票池
+
+def prepare_list(context):
+    g.yizi_list = get_yizi_auction_stocks(context)
+    log.info("\n📅 9:26 竞价一字板：" + str(g.yizi_list))
+
+# ===========================
+# 盘中买入（从6点缓存池里选股）
+# ===========================
+def scan_buy(context):
+    now = context.current_dt
+    log.info(f"\n⏰ {now.strftime('%H:%M')} 执行盘中买入扫描")
+
+    holds = [s for s in context.portfolio.positions if context.portfolio.positions[s].total_amount > 0]
+    if len(holds) >= BUY_MAX_COUNT:
+        log.info("→ 持仓已满3只，停止买入")
+        return
+
+    cash = context.portfolio.available_cash
+    need = BUY_MAX_COUNT - len(holds)
+    per_cash = cash / need * 0.95 if need > 0 else 0
+    current_data = get_current_data()
+
+    # ============= 策略1：原一字板炸板 =============
+    for code in g.yizi_list:
+        if len(holds) >= BUY_MAX_COUNT:
+            break
+        ok, zhang = check_zhaban(code, now)
+        log.info(f"→ [一字板] {code} 涨幅：{zhang}%")
+        if ok:
+            order_value(code, per_cash)
+            name = get_security_info(code).display_name
+            price = current_data[code].last_price
+            qty = context.portfolio.positions[code].total_amount
+            amount = price * qty
+            log.info(f"✅ [一字炸板买入] {name} | {code} | 价格：{price:.2f} | 数量：{int(qty)} | 金额：{amount:.2f}")
+            holds.append(code)
+
+    # ============= 策略2：6点缓存池 → 低开3%买入 =============
+    for code in g.temp_target_pool:
+        if len(holds) >= BUY_MAX_COUNT:
+            break
+        if code in holds:
+            continue
+
+        try:
+            df = get_bars(code, count=1, unit='1d', end_dt=now, fields=['open'])
+            yd_open = df['open'].iloc[0]
+            now_price = current_data[code].last_price
+
+            # 核心条件：现价 < 昨开 * 0.97
+            if now_price < yd_open * TODAY_BUY_PRICE_RATIO:
+                order_value(code, per_cash)
+                name = get_security_info(code).display_name
+                qty = context.portfolio.positions[code].total_amount
+                amount = now_price * qty
+                log.info(f"✅ [6点池低吸] {name} | {code} | 昨开：{yd_open:.2f} | 现价：{now_price:.2f} | 数量：{int(qty)} | 金额：{amount:.2f}")
+                holds.append(code)
+        except:
+            continue
+
+# ===========================
+# 卖出（涨停强制不卖）
+# ===========================
+PROFIT_TAKE_RATIO = 1.2
+STOP_LOSS_MA5_RATIO = 0.986
+SELL_1ST_TIMES = ['14:30:00']
+SELL_2ND_TIMES = ['11:00:00', '14:50:00']
+
+def register_sell_tasks():
+    for t in SELL_1ST_TIMES: run_daily(sell_1st, time=t)
+    for t in SELL_2ND_TIMES: run_daily(sell_2nd, time=t)
+def sell_1st(context): sell_out(context, 1)
+def sell_2nd(context): sell_out(context, 2)
+
+def sell_out(context, times=1):
+    current_data = get_current_data()
+    hold_codes = list(context.portfolio.positions.keys())
+    
+    for code in hold_codes:
+        try:
+            pos = context.portfolio.positions[code]
+            if pos.closeable_amount <= 0:
+                continue
+            
+            px = current_data[code].last_price
+            cost = pos.avg_cost
+            high_limit = current_data[code].high_limit
+
+            # 涨停强制不卖
+            if px >= high_limit - 0.001:
+                log.info(f"🚫 {code} 涨停，锁定不卖")
+                continue
+
+            # 止盈
+            if px > cost * PROFIT_TAKE_RATIO:
+                order_target(code, 0)
+                log.info(f"📈 {code} 止盈卖出")
+
+            # 止损
+            if times == 2:
+                bars = get_bars(code, 5, '1m', fields=['close'])
+                if len(bars) >= 5:
+                    ma5 = bars['close'].mean()
+                    ma6 = ma5 * STOP_LOSS_MA5_RATIO
+                    # 打印调试信息，格式和PTRADE的日志保持一致
+                    log.info(f"🔍【调试 {code}】用于计算MA5的5个价格: {[f'{p:.3f}' for p in bars['close'].tolist()]}")
+                    log.info(f"📉【调试 {code}】5分钟均线(MA5): {ma5:.3f} |5分钟均线(MA6): {ma6:.3f}|  当前价(px): {px:.3f}")
+                    if px < ma5 * STOP_LOSS_MA5_RATIO:
+                        order_target(code, 0)
+                        log.info(f"📉 {code} 止损卖出")
+        except:
+            continue
+
+def before_trading_start(context):
+    pass
